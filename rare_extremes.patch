@@ -1,0 +1,799 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/conf/config.yaml AINPP-ENSO-main/conf/config.yaml
+--- AINPP-ENSO-orig/conf/config.yaml	2026-12-15 19:53:12.628960055 +0000
++++ AINPP-ENSO-main/conf/config.yaml	2026-12-15 19:56:24.340512139 +0000
+@@ -15,6 +15,7 @@
+   - discriminator: patchgan
+   - training: gan
+   - dataset: gsmap
++  - sampling: none      # switch with: sampling=rare
+   - loss: hybrid_mse_ssim
+   - inference: default
+   - evaluation: default
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/conf/loss/tiered_hybrid.yaml AINPP-ENSO-main/conf/loss/tiered_hybrid.yaml
+--- AINPP-ENSO-orig/conf/loss/tiered_hybrid.yaml	1970-01-01 00:00:00.000000000 +0000
++++ AINPP-ENSO-main/conf/loss/tiered_hybrid.yaml	2026-12-15 19:56:04.434368695 +0000
+@@ -0,0 +1,18 @@
++# Tiered weighted MSE + L1 + SSIM  (weights follow the paper: 1.0 / 0.5 / 0.1)
++# NOTE: the repo default (hybrid_mse_ssim) has no L1 term and uses weight = 1 + 2*y.
++_target_: ainpp_pb_latam.losses.HybridLoss
++weights: [1.0, 0.5, 0.1]
++
++losses:
++  - _target_: ainpp_pb_latam.losses.TieredWeightedMSELoss
++    thresholds: [0.1, 1.0, 5.0, 10.0, 20.0]
++    weights:    [2.0, 3.0, 5.0, 8.0, 12.0]   # or the output of scripts/build_patch_index.py
++    under_factor: 1.0                        # try 1.25 only after the ablation below
++    under_from: 5.0
++    normalize: mean
++
++  - _target_: torch.nn.L1Loss
++
++  - _target_: ainpp_pb_latam.losses.SSIMLoss
++    window_size: 11
++    in_channels: 1
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/conf/sampling/none.yaml AINPP-ENSO-main/conf/sampling/none.yaml
+--- AINPP-ENSO-orig/conf/sampling/none.yaml	1970-01-01 00:00:00.000000000 +0000
++++ AINPP-ENSO-main/conf/sampling/none.yaml	2026-12-15 19:56:04.438909840 +0000
+@@ -0,0 +1,2 @@
++# Baseline behaviour: dataset.overrides.train.steps_per_epoch (random uniform mode).
++enabled: false
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/conf/sampling/rare.yaml AINPP-ENSO-main/conf/sampling/rare.yaml
+--- AINPP-ENSO-orig/conf/sampling/rare.yaml	1970-01-01 00:00:00.000000000 +0000
++++ AINPP-ENSO-main/conf/sampling/rare.yaml	2026-12-15 19:56:15.301080929 +0000
+@@ -0,0 +1,13 @@
++# Rarity-weighted patch sampling (see src/ainpp_pb_latam/sampling.py).
++# Requires:  python scripts/build_patch_index.py   (one pass over the TRAIN target)
++enabled: true
++index_path: outputs/patch_index_train.npz
++thresholds: [0.1, 1.0, 5.0, 10.0]   # mm/h; tiers = dry + one per threshold
++min_pixels: 10                      # pixel-hours (over the 6 target frames) needed to reach a tier
++steps_per_epoch: 500          # BATCHES per rank per epoch (the dataset class would read it as samples)
++# Tier order: dry, >=0.1, >=1, >=5, >=10 mm/h. Either give explicit masses...
++tier_probs: [0.15, 0.25, 0.25, 0.20, 0.15]
++# ...or set tier_probs: null and use gamma (0 = natural, 1 = balanced tiers).
++gamma: 0.5
++uniform_mix: 0.3              # fraction of draws that follow the natural distribution
++seed: 42
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/scripts/build_patch_index.py AINPP-ENSO-main/scripts/build_patch_index.py
+--- AINPP-ENSO-orig/scripts/build_patch_index.py	1970-01-01 00:00:00.000000000 +0000
++++ AINPP-ENSO-main/scripts/build_patch_index.py	2026-12-15 19:56:15.292415917 +0000
+@@ -0,0 +1,37 @@
++"""
++One-pass rarity index over the TRAIN target (see ainpp_pb_latam/sampling.py).
++
++Usage (uses the same Hydra dataset config as training, so stride/patches match):
++
++    python scripts/build_patch_index.py \
++        sampling=rare dataset=gsmap
++
++Writes ``cfg.sampling.index_path`` and logs the tier frequencies plus suggested
++weights for ``TieredWeightedMSELoss``.
++"""
++
++import logging
++
++import hydra
++from hydra.utils import instantiate
++from omegaconf import DictConfig
++
++from ainpp_pb_latam.sampling import DEFAULT_THRESHOLDS, build_patch_index
++
++
++@hydra.main(version_base=None, config_path="../conf", config_name="config")
++def main(cfg: DictConfig) -> None:
++    logging.basicConfig(level=logging.INFO)
++    train_kwargs = dict(cfg.dataset.overrides.train)
++    train_kwargs["steps_per_epoch"] = None  # deterministic index space: idx -> (t0, patch)
++    ds = instantiate(cfg.dataset.dataset, **train_kwargs)
++    build_patch_index(
++        ds,
++        out_path=cfg.sampling.index_path,
++        thresholds=cfg.sampling.get("thresholds", DEFAULT_THRESHOLDS),
++        min_pixels=cfg.sampling.get("min_pixels", 10),
++    )
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/scripts/train_flow.py AINPP-ENSO-main/scripts/train_flow.py
+--- AINPP-ENSO-orig/scripts/train_flow.py	2026-12-15 19:53:12.630614375 +0000
++++ AINPP-ENSO-main/scripts/train_flow.py	2026-12-15 19:56:24.340016116 +0000
+@@ -71,11 +71,27 @@
+ 
+         # Instantiate Datasets
+         # We unpack (** overrides) specific configurations for train/val splits
+-        train_ds = instantiate(cfg.dataset.dataset, **cfg.dataset.overrides.train)
++        use_rare = bool(cfg.get("sampling", {}).get("enabled", False))
++        train_kwargs = dict(cfg.dataset.overrides.train)
++        if use_rare:
++            # Deterministic index space (idx -> (t0, patch)); the sampler decides what to draw.
++            train_kwargs["steps_per_epoch"] = None
++        train_ds = instantiate(cfg.dataset.dataset, **train_kwargs)
+         val_ds = instantiate(cfg.dataset.dataset, **cfg.dataset.overrides.validation)
+ 
+         # Configure Samplers (Required for DDP)
+-        train_sampler = DistributedSampler(train_ds, shuffle=True) if use_ddp else None
++        if use_rare:
++            from ainpp_pb_latam.sampling import build_train_sampler
++
++            # Rank-aware (reads torch.distributed itself); engine calls set_epoch().
++            train_sampler = build_train_sampler(
++                cfg.sampling,
++                train_ds,
++                batch_size=cfg.dataset.train_loader.batch_size,
++                steps_per_epoch=cfg.sampling.steps_per_epoch,
++            )
++        else:
++            train_sampler = DistributedSampler(train_ds, shuffle=True) if use_ddp else None
+         val_sampler = DistributedSampler(val_ds, shuffle=False) if use_ddp else None
+ 
+         # Instantiate DataLoaders
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/scripts/train_gan.py AINPP-ENSO-main/scripts/train_gan.py
+--- AINPP-ENSO-orig/scripts/train_gan.py	2026-12-15 19:53:12.630624063 +0000
++++ AINPP-ENSO-main/scripts/train_gan.py	2026-12-15 19:56:24.340352846 +0000
+@@ -71,11 +71,27 @@
+ 
+         # Instantiate Datasets
+         # We unpack (** overrides) specific configurations for train/val splits
+-        train_ds = instantiate(cfg.dataset.dataset, **cfg.dataset.overrides.train)
++        use_rare = bool(cfg.get("sampling", {}).get("enabled", False))
++        train_kwargs = dict(cfg.dataset.overrides.train)
++        if use_rare:
++            # Deterministic index space (idx -> (t0, patch)); the sampler decides what to draw.
++            train_kwargs["steps_per_epoch"] = None
++        train_ds = instantiate(cfg.dataset.dataset, **train_kwargs)
+         val_ds = instantiate(cfg.dataset.dataset, **cfg.dataset.overrides.validation)
+ 
+         # Configure Samplers (Required for DDP)
+-        train_sampler = DistributedSampler(train_ds, shuffle=True) if use_ddp else None
++        if use_rare:
++            from ainpp_pb_latam.sampling import build_train_sampler
++
++            # Rank-aware (reads torch.distributed itself); engine calls set_epoch().
++            train_sampler = build_train_sampler(
++                cfg.sampling,
++                train_ds,
++                batch_size=cfg.dataset.train_loader.batch_size,
++                steps_per_epoch=cfg.sampling.steps_per_epoch,
++            )
++        else:
++            train_sampler = DistributedSampler(train_ds, shuffle=True) if use_ddp else None
+         val_sampler = DistributedSampler(val_ds, shuffle=False) if use_ddp else None
+ 
+         # Instantiate DataLoaders
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/src/ainpp_pb_latam/losses.py AINPP-ENSO-main/src/ainpp_pb_latam/losses.py
+--- AINPP-ENSO-orig/src/ainpp_pb_latam/losses.py	2026-12-15 19:53:12.630968185 +0000
++++ AINPP-ENSO-main/src/ainpp_pb_latam/losses.py	2026-12-15 19:56:04.430368695 +0000
+@@ -476,3 +476,86 @@
+                 loss += F.mse_loss(x, y)
+ 
+         return loss
++
++
++class TieredWeightedMSELoss(nn.Module):
++    """
++    Piecewise-constant ("tiered") weighted MSE for heavy-tailed rain rates.
++
++    Compared with ``WeightedMSELoss`` (weight = 1 + alpha * y, unbounded) the
++    weight here is capped and interpretable:
++
++        w(y) = 1                      if y <  thresholds[0]
++             = weights[k]             if thresholds[k] <= y < thresholds[k+1]
++
++    so a 60 mm/h pixel cannot dominate the batch gradient the way a linear
++    weight (1 + 2*60 = 121) does, while >=5 / >=10 mm/h still count much more
++    than drizzle. Tensors are expected in mm/h (the dataset does not
++    standardise). If you switch to a log1p input/target, convert the thresholds
++    with ``math.log1p`` first.
++
++    Args:
++        thresholds: ascending rain-rate thresholds (mm/h).
++        weights: weight applied from each threshold up (same length).
++        under_factor: extra multiplier for under-prediction (pred < target) on
++            pixels with target >= ``under_from``. 1.0 disables it. Values > 1
++            fight the peak-attenuation seen in the benchmark but raise bias/FAR;
++            keep it small (<= 1.5) and watch frequency bias.
++        under_from: threshold (mm/h) above which ``under_factor`` applies.
++        normalize: "mean" (default; same scale convention as the existing
++            losses) or "sum_w" (divide by the mean weight, keeps the loss scale
++            comparable when you change the weights).
++    """
++
++    def __init__(
++        self,
++        thresholds: Sequence[float] = (0.1, 1.0, 5.0, 10.0, 20.0),
++        weights: Sequence[float] = (2.0, 3.0, 5.0, 8.0, 12.0),
++        under_factor: float = 1.0,
++        under_from: float = 5.0,
++        normalize: str = "mean",
++    ):
++        super().__init__()
++        if len(thresholds) != len(weights):
++            raise ValueError("thresholds and weights must have the same length.")
++        pairs = sorted(zip((float(t) for t in thresholds), (float(w) for w in weights)))
++        thr = torch.tensor([p[0] for p in pairs], dtype=torch.float32)
++        w = torch.tensor([1.0] + [p[1] for p in pairs], dtype=torch.float32)  # tier 0 = dry
++        if normalize not in ("mean", "sum_w"):
++            raise ValueError("normalize must be 'mean' or 'sum_w'.")
++        self.register_buffer("thresholds", thr)
++        self.register_buffer("tier_weights", w)
++        self.under_factor = float(under_factor)
++        self.under_from = float(under_from)
++        self.normalize = normalize
++
++    def tiers(self, target: torch.Tensor) -> torch.Tensor:
++        """Tier index per pixel (0 = below thresholds[0])."""
++        return torch.bucketize(target.contiguous(), self.thresholds, right=True)
++
++    def weight_map(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
++        w = self.tier_weights[self.tiers(target)]
++        if self.under_factor != 1.0:
++            under = (input < target) & (target >= self.under_from)
++            w = torch.where(under, w * self.under_factor, w)
++        return w
++
++    def forward(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
++        se = (input - target) ** 2
++        w = self.weight_map(input, target).to(se.dtype)
++        loss = (w * se).mean()
++        if self.normalize == "sum_w":
++            loss = loss / w.mean().clamp_min(1e-8)
++        return loss
++
++    @torch.no_grad()
++    def per_tier_mse(self, input: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
++        """Unweighted MSE per tier (NaN where a tier is absent). Useful for logging."""
++        tier = self.tiers(target).flatten()
++        se = ((input - target) ** 2).flatten()
++        n = self.tier_weights.numel()
++        sums = torch.zeros(n, device=se.device, dtype=se.dtype).index_add_(0, tier, se)
++        cnt = torch.zeros(n, device=se.device, dtype=se.dtype).index_add_(
++            0, tier, torch.ones_like(se)
++        )
++        return torch.where(cnt > 0, sums / cnt.clamp_min(1), torch.full_like(sums, float("nan")))
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/src/ainpp_pb_latam/sampling.py AINPP-ENSO-main/src/ainpp_pb_latam/sampling.py
+--- AINPP-ENSO-orig/src/ainpp_pb_latam/sampling.py	1970-01-01 00:00:00.000000000 +0000
++++ AINPP-ENSO-main/src/ainpp_pb_latam/sampling.py	2026-12-15 19:56:15.287657661 +0000
+@@ -0,0 +1,336 @@
++"""
++Rarity-aware patch sampling for the AINPP-PB-LATAM benchmark.
++
++Problem
++-------
++``AINPPPBLATAMDataset`` in random mode (``steps_per_epoch`` set) draws
++``(t0, patch_origin)`` uniformly. Because ~94% of pixels are dry and only a
++tiny fraction reaches >= 5 or >= 10 mm/h, most training patches carry no
++extreme signal at all.
++
++Solution
++--------
++1. ``build_patch_index`` makes ONE pass over the *training* target and stores,
++   for every (target frame, patch origin), how many pixels exceed each
++   threshold. It is aggregated per sample (6 target frames) at load time.
++2. ``RarityWeightedSampler`` yields indices of the dataset **in deterministic
++   mode** (``steps_per_epoch=null``), where ``idx -> (valid_t0[idx // P],
++   patch_origins[idx % P])``. It draws indices with replacement using
++   tier-level probabilities, optionally mixed with the natural (uniform)
++   distribution.
++
++No synthetic data is created: the sampler only changes *which real patches*
++the model sees, so the physics of each patch is untouched.
++
++IMPORTANT: statistics are computed from the training group only; thresholds
++are fixed a priori (they are not tuned on validation/test).
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Iterator, Optional, Sequence
++
++import numpy as np
++import torch
++import torch.distributed as dist
++from torch.utils.data import Sampler
++
++logger = logging.getLogger(__name__)
++
++DEFAULT_THRESHOLDS = (0.1, 1.0, 5.0, 10.0)  # mm/h; same as the benchmark metrics
++
++
++# ----------------------------------------------------------------------------
++# 1) Index construction (one pass over the train target)
++# ----------------------------------------------------------------------------
++@dataclass
++class PatchStats:
++    """Per-sample rarity statistics for a given dataset configuration."""
++
++    tier: np.ndarray  # (N,) int8, N = len(valid_t0) * n_patches; 0 = dry
++    pixel_hours: np.ndarray  # (N, K) int32, pixels >= thr_k summed over target frames
++    thresholds: tuple
++    min_pixels: int
++    meta: dict
++
++    @property
++    def n_tiers(self) -> int:
++        return len(self.thresholds) + 1  # tier 0 (dry) + one per threshold
++
++
++def _meta_from_dataset(ds, thresholds: Sequence[float], min_pixels: int) -> dict:
++    return {
++        "zarr_path": str(ds.zarr_path),
++        "group": ds.group,
++        "target_var": ds.target_var,
++        "total_timesteps": int(ds.total_timesteps),
++        "input_timesteps": int(ds.input_timesteps),
++        "output_timesteps": int(ds.output_timesteps),
++        "stride_t": int(ds.stride_t),
++        "n_valid_t0": len(ds.valid_t0),
++        "patch_origins": [list(map(int, o)) for o in ds.patch_origins],
++        "patch_hw": [int(ds.patch_h), int(ds.patch_w)],
++        "thresholds": [float(t) for t in thresholds],
++        "min_pixels": int(min_pixels),
++    }
++
++
++def build_patch_index(
++    ds,
++    out_path: str | Path,
++    thresholds: Sequence[float] = DEFAULT_THRESHOLDS,
++    min_pixels: int = 10,
++    time_block: int = 168,
++) -> PatchStats:
++    """
++    Scan ``ds.target_da`` once and save the rarity tier of every sample.
++
++    Args:
++        ds: an ``AINPPPBLATAMDataset`` opened on the TRAIN group in
++            deterministic mode (``steps_per_epoch=None``) with the same
++            stride/patch config used for training.
++        out_path: ``.npz`` file to write.
++        thresholds: rain-rate thresholds in mm/h (ascending).
++        min_pixels: minimum number of pixel-hours (summed over the target
++            frames of one sample) at a threshold for the sample to reach that
++            tier. Avoids promoting patches with one isolated noisy pixel.
++        time_block: hours read per chunk (matches the Zarr time chunk, 168).
++
++    Returns:
++        PatchStats
++    """
++    thresholds = tuple(sorted(float(t) for t in thresholds))
++    K = len(thresholds)
++    T = ds.total_timesteps
++    origins = ds.patch_origins
++    P = len(origins)
++    ph, pw = ds.patch_h, ds.patch_w
++    Lin, Lout = ds.input_timesteps, ds.output_timesteps
++
++    # counts[t, p, k] = #pixels >= thr_k in target frame t, patch p
++    counts = np.zeros((T, P, K), dtype=np.int32)
++    thr = np.asarray(thresholds, dtype=np.float32)
++
++    for a in range(0, T, time_block):
++        b = min(a + time_block, T)
++        block = ds.target_da.isel(time=slice(a, b)).to_numpy()  # (tb, H, W), NaN->0 done
++        for p, (i0, j0) in enumerate(origins):
++            sub = block[:, i0 : i0 + ph, j0 : j0 + pw]
++            for k in range(K):
++                counts[a:b, p, k] = (sub >= thr[k]).sum(axis=(1, 2))
++        logger.info("patch index: %d/%d hours", b, T)
++
++    # Sliding sum over the Lout target frames of each sample (t_in_end .. +Lout)
++    csum = np.concatenate(
++        [np.zeros((1, P, K), dtype=np.int64), np.cumsum(counts, axis=0, dtype=np.int64)], axis=0
++    )
++    t0s = np.asarray(ds.valid_t0, dtype=np.int64)
++    start = t0s + Lin
++    end = start + Lout
++    ph_sum = csum[end] - csum[start]  # (n_t0, P, K)
++    pixel_hours = ph_sum.reshape(-1, K).astype(np.int32)  # idx = it * P + p
++
++    reached = pixel_hours >= int(min_pixels)  # (N, K)
++    tier = np.zeros(len(pixel_hours), dtype=np.int8)
++    for k in range(K):  # highest threshold reached wins
++        tier[reached[:, k]] = k + 1
++
++    meta = _meta_from_dataset(ds, thresholds, min_pixels)
++    # Fraction of pixels >= thr_k over the whole train period (cumulative).
++    meta["pixel_freq"] = (counts.sum(axis=(0, 1), dtype=np.float64) / (T * P * ph * pw)).tolist()
++    out_path = Path(out_path)
++    out_path.parent.mkdir(parents=True, exist_ok=True)
++    np.savez_compressed(
++        out_path,
++        tier=tier,
++        pixel_hours=pixel_hours,
++        meta=np.asarray(json.dumps(meta)),
++    )
++    stats = PatchStats(tier, pixel_hours, thresholds, int(min_pixels), meta)
++    _log_tier_table(stats)
++    return stats
++
++
++def load_patch_index(path: str | Path, ds=None) -> PatchStats:
++    """Load a cached index; if ``ds`` is given, verify it matches the dataset."""
++    z = np.load(path, allow_pickle=False)
++    meta = json.loads(str(z["meta"]))
++    stats = PatchStats(
++        tier=z["tier"],
++        pixel_hours=z["pixel_hours"],
++        thresholds=tuple(meta["thresholds"]),
++        min_pixels=int(meta["min_pixels"]),
++        meta=meta,
++    )
++    if ds is not None:
++        expected = _meta_from_dataset(ds, stats.thresholds, stats.min_pixels)
++        for key in (
++            "group",
++            "target_var",
++            "total_timesteps",
++            "input_timesteps",
++            "output_timesteps",
++            "stride_t",
++            "n_valid_t0",
++            "patch_origins",
++            "patch_hw",
++        ):
++            if expected[key] != meta[key]:
++                raise ValueError(
++                    f"Patch index '{path}' does not match the dataset ({key}: "
++                    f"index={meta[key]!r} vs dataset={expected[key]!r}). "
++                    "Rebuild it with scripts/build_patch_index.py."
++                )
++        if len(stats.tier) != len(ds.valid_t0) * len(ds.patch_origins):
++            raise ValueError("Patch index length differs from the dataset index space.")
++    return stats
++
++
++def suggest_tier_weights(
++    pixel_freq: Sequence[float], gamma: float = 0.5, w_max: float = 20.0
++) -> list:
++    """
++    Inverse-density weights for ``TieredWeightedMSELoss`` from the *cumulative*
++    pixel frequencies ``P(y >= thr_k)`` stored in the index.
++
++    Band k = [thr_k, thr_{k+1}) has frequency f_k = F_k - F_{k+1}; the dry band
++    has f_dry = 1 - F_0 and weight 1. Weight_k = (f_dry / f_k) ** gamma, capped
++    at ``w_max`` (gamma=0.5 is a conservative square-root rebalancing).
++    """
++    F = np.asarray(pixel_freq, dtype=np.float64)
++    band = F - np.append(F[1:], 0.0)
++    f_dry = max(1.0 - F[0], 1e-12)
++    w = (f_dry / np.maximum(band, 1e-12)) ** float(gamma)
++    return [float(x) for x in np.clip(w, 1.0, w_max)]
++
++
++def tier_frequencies(stats: PatchStats) -> np.ndarray:
++    return np.bincount(stats.tier, minlength=stats.n_tiers) / len(stats.tier)
++
++
++def _log_tier_table(stats: PatchStats) -> None:
++    freq = tier_frequencies(stats)
++    labels = ["dry (<%.1f)" % stats.thresholds[0]] + [f">= {t:g} mm/h" for t in stats.thresholds]
++    for lab, f in zip(labels, freq):
++        logger.info("tier %-14s %8.3f%% of samples", lab, 100 * f)
++    pf = stats.meta.get("pixel_freq")
++    if pf:
++        logger.info(
++            "pixel frequency P(y>=thr): %s",
++            {f"{t:g}": f"{100*f:.4f}%" for t, f in zip(stats.thresholds, pf)},
++        )
++        logger.info(
++            "suggested tier weights (gamma=0.5, cap=20) for thresholds %s: %s",
++            list(stats.thresholds),
++            [round(w, 2) for w in suggest_tier_weights(pf)],
++        )
++
++
++# ----------------------------------------------------------------------------
++# 2) Sampler
++# ----------------------------------------------------------------------------
++class RarityWeightedSampler(Sampler[int]):
++    """
++    Draw dataset indices with replacement according to the rarity tier.
++
++    Per-tier probability mass ``q_k`` is either given explicitly (``tier_probs``,
++    one entry per tier, dry first) or derived from the natural frequencies
++    ``f_k`` as ``q_k ∝ f_k ** (1 - gamma)`` (gamma=0 -> natural sampling,
++    gamma=1 -> perfectly balanced tiers). Mass of absent tiers is redistributed.
++    The result is mixed with the natural distribution:
++
++        w_i = (1 - uniform_mix) * q_{tier(i)} / N_{tier(i)} + uniform_mix / N
++
++    Works with DDP: each rank draws its own stream (seed + epoch + rank).
++    Call ``set_epoch`` every epoch (``engine.run_training`` already does).
++    """
++
++    def __init__(
++        self,
++        stats: PatchStats,
++        num_samples: int,
++        tier_probs: Optional[Sequence[float]] = None,
++        gamma: float = 0.5,
++        uniform_mix: float = 0.3,
++        seed: int = 42,
++        rank: Optional[int] = None,
++        world_size: Optional[int] = None,
++    ) -> None:
++        if not 0.0 <= uniform_mix <= 1.0:
++            raise ValueError("uniform_mix must be in [0, 1].")
++        if dist.is_available() and dist.is_initialized():
++            rank = dist.get_rank() if rank is None else rank
++            world_size = dist.get_world_size() if world_size is None else world_size
++        self.rank = 0 if rank is None else int(rank)
++        self.world_size = 1 if world_size is None else int(world_size)
++        self.seed = int(seed)
++        self.epoch = 0
++        self.num_samples = int(num_samples)  # per rank
++
++        tier = torch.as_tensor(stats.tier.astype(np.int64))
++        n_tiers = stats.n_tiers
++        counts = torch.bincount(tier, minlength=n_tiers).double()
++        natural = counts / counts.sum()
++
++        if tier_probs is not None:
++            if len(tier_probs) != n_tiers:
++                raise ValueError(
++                    f"tier_probs needs {n_tiers} entries (dry + one per threshold), "
++                    f"got {len(tier_probs)}."
++                )
++            q = torch.as_tensor(list(tier_probs), dtype=torch.float64)
++        else:
++            q = natural.pow(1.0 - float(gamma))
++        q = q * (counts > 0)  # tiers without samples cannot be drawn
++        q = q / q.sum()
++
++        w_tier = q / counts.clamp_min(1)
++        w = (1.0 - uniform_mix) * w_tier[tier] + uniform_mix / len(tier)
++        self.weights = w / w.sum()
++        self.tier_mass = self._effective_mass(tier, self.weights, n_tiers)
++        self.natural = natural
++        logger.info(
++            "RarityWeightedSampler tier mass (natural -> sampled): %s",
++            [f"{100*a:.2f}%->{100*b:.2f}%" for a, b in zip(natural.tolist(), self.tier_mass.tolist())],
++        )
++
++    @staticmethod
++    def _effective_mass(tier: torch.Tensor, w: torch.Tensor, n_tiers: int) -> torch.Tensor:
++        mass = torch.zeros(n_tiers, dtype=torch.float64)
++        mass.scatter_add_(0, tier, w)
++        return mass
++
++    def set_epoch(self, epoch: int) -> None:
++        self.epoch = int(epoch)
++
++    def __len__(self) -> int:
++        return self.num_samples
++
++    def __iter__(self) -> Iterator[int]:
++        g = torch.Generator()
++        g.manual_seed(self.seed + 1_000_003 * self.epoch + 7919 * self.rank)
++        idx = torch.multinomial(self.weights, self.num_samples, replacement=True, generator=g)
++        return iter(idx.tolist())
++
++
++def build_train_sampler(cfg_sampling, dataset, batch_size: int, steps_per_epoch: int):
++    """
++    Helper used by the training scripts.
++
++    ``steps_per_epoch`` is interpreted as *batches per rank per epoch*, which
++    is what ``conf/dataset/*.yaml`` documents (the dataset class itself treats
++    it as a number of samples when random mode is on).
++    """
++    stats = load_patch_index(cfg_sampling.index_path, ds=dataset)
++    return RarityWeightedSampler(
++        stats,
++        num_samples=int(steps_per_epoch) * int(batch_size),
++        tier_probs=cfg_sampling.get("tier_probs", None),
++        gamma=float(cfg_sampling.get("gamma", 0.5)),
++        uniform_mix=float(cfg_sampling.get("uniform_mix", 0.3)),
++        seed=int(cfg_sampling.get("seed", 42)),
++    )
+diff -ruN -x __pycache__ -x '*.pyc' -x coverage.json AINPP-ENSO-orig/tests/test_sampling.py AINPP-ENSO-main/tests/test_sampling.py
+--- AINPP-ENSO-orig/tests/test_sampling.py	1970-01-01 00:00:00.000000000 +0000
++++ AINPP-ENSO-main/tests/test_sampling.py	2026-12-16 00:44:03.449025474 +0000
+@@ -0,0 +1,202 @@
++from pathlib import Path
++
++import numpy as np
++import pytest
++import torch
++import xarray as xr
++from torch.utils.data import DataLoader
++
++from ainpp_pb_latam.datasets.gsmap import AINPPPBLATAMDataset
++from ainpp_pb_latam.losses import HybridLoss, TieredWeightedMSELoss
++from ainpp_pb_latam.sampling import (
++    RarityWeightedSampler,
++    build_patch_index,
++    load_patch_index,
++    suggest_tier_weights,
++)
++
++T, H, W = 240, 64, 80
++LIN, LOUT, PATCH = 12, 6, 32
++
++
++@pytest.fixture(scope="module")
++def heavy_zarr(tmp_path_factory) -> Path:
++    """Zero-inflated, heavy-tailed rain with a few intense storms."""
++    rng = np.random.default_rng(0)
++    path = tmp_path_factory.mktemp("z") / "heavy.zarr"
++    for group in ("train", "validation"):
++        y = np.zeros((T, H, W), dtype=np.float32)
++        light = rng.random((T, H, W)) < 0.0015
++        y[light] = rng.exponential(0.8, light.sum()).astype(np.float32)
++        for t in rng.choice(T - 8, 4, replace=False):  # intense storms
++            i, j = rng.integers(0, H - 10), rng.integers(0, W - 10)
++            y[t : t + 6, i : i + 10, j : j + 10] = rng.uniform(6, 40, (6, 10, 10))
++        x = np.clip(y + rng.normal(0, 0.1, y.shape), 0, None).astype(np.float32)
++        y[rng.random(y.shape) < 0.01] = np.nan  # NaNs must be treated as 0
++        ds = xr.Dataset(
++            {"gsmap_nrt": (("time", "lat", "lon"), x), "gsmap_mvk": (("time", "lat", "lon"), y)},
++            coords={
++                "time": np.arange(T),
++                "lat": np.linspace(-5, 5, H),
++                "lon": np.linspace(-5, 5, W),
++            },
++        )
++        ds.to_zarr(path, group=group, mode="a", consolidated=True)
++    return path
++
++
++def _dataset(path, group="train", **kw):
++    return AINPPPBLATAMDataset(
++        zarr_path=str(path),
++        group=group,
++        input_timesteps=LIN,
++        output_timesteps=LOUT,
++        stride=1,
++        patch_height=PATCH,
++        patch_width=PATCH,
++        steps_per_epoch=None,
++        **kw,
++    )
++
++
++def test_index_matches_bruteforce(heavy_zarr, tmp_path):
++    ds = _dataset(heavy_zarr)
++    stats = build_patch_index(ds, tmp_path / "idx.npz", thresholds=(0.1, 1.0, 5.0, 10.0), min_pixels=10)
++    P = len(ds.patch_origins)
++    assert len(stats.tier) == len(ds.valid_t0) * P
++
++    rng = np.random.default_rng(1)
++    for idx in rng.choice(len(stats.tier), 40, replace=False):
++        _, y = ds[int(idx)]
++        counts = [(y.numpy() >= t).sum() for t in stats.thresholds]
++        assert list(stats.pixel_hours[idx]) == counts
++        expected = max([0] + [k + 1 for k, c in enumerate(counts) if c >= 10])
++        assert stats.tier[idx] == expected
++    assert stats.tier.max() >= 3  # storms reach the high tiers
++
++
++def test_index_is_validated_against_dataset(heavy_zarr, tmp_path):
++    ds = _dataset(heavy_zarr)
++    build_patch_index(ds, tmp_path / "idx.npz")
++    load_patch_index(tmp_path / "idx.npz", ds=ds)  # ok
++    other = _dataset(heavy_zarr, group="validation")
++    with pytest.raises(ValueError, match="does not match"):
++        load_patch_index(tmp_path / "idx.npz", ds=other)
++
++
++def test_sampler_shifts_mass_to_extremes(heavy_zarr, tmp_path):
++    ds = _dataset(heavy_zarr)
++    stats = build_patch_index(ds, tmp_path / "idx.npz")
++    nat = np.bincount(stats.tier, minlength=stats.n_tiers) / len(stats.tier)
++
++    sampler = RarityWeightedSampler(stats, num_samples=20000, gamma=0.8, uniform_mix=0.2, seed=3)
++    drawn = np.fromiter(iter(sampler), dtype=np.int64)
++    got = np.bincount(stats.tier[drawn], minlength=stats.n_tiers) / len(drawn)
++    assert got[-1] > 2 * nat[-1]  # top tier strongly over-represented
++    assert got[0] < nat[0]  # dry under-represented
++    np.testing.assert_allclose(got, sampler.tier_mass.numpy(), atol=0.02)
++    assert len(sampler) == 20000
++
++
++def test_sampler_explicit_probs_and_validation(heavy_zarr, tmp_path):
++    ds = _dataset(heavy_zarr)
++    stats = build_patch_index(ds, tmp_path / "idx.npz")
++    with pytest.raises(ValueError):
++        RarityWeightedSampler(stats, 10, tier_probs=[0.5, 0.5])
++    s = RarityWeightedSampler(
++        stats, 10, tier_probs=[0.2, 0.2, 0.2, 0.2, 0.2], uniform_mix=0.0
++    )
++    present = np.bincount(stats.tier, minlength=stats.n_tiers) > 0
++    np.testing.assert_allclose(s.tier_mass.numpy()[present], 1 / present.sum(), atol=1e-9)
++
++
++def test_sampler_reproducible_and_rank_aware(heavy_zarr, tmp_path):
++    ds = _dataset(heavy_zarr)
++    stats = build_patch_index(ds, tmp_path / "idx.npz")
++    mk = lambda rank: RarityWeightedSampler(stats, 64, seed=5, rank=rank, world_size=2)
++    a0, a0b, a1 = mk(0), mk(0), mk(1)
++    assert list(a0) == list(a0b)  # same rank/epoch -> same stream
++    assert list(a0) != list(a1)  # ranks differ
++    first = list(a0)
++    a0.set_epoch(1)
++    assert list(a0) != first  # epochs differ
++
++
++def test_dataloader_end_to_end(heavy_zarr, tmp_path):
++    ds = _dataset(heavy_zarr)
++    stats = build_patch_index(ds, tmp_path / "idx.npz")
++    sampler = RarityWeightedSampler(stats, num_samples=32, seed=0)
++    loader = DataLoader(ds, batch_size=8, sampler=sampler, num_workers=0)
++    assert len(loader) == 4
++    x, y = next(iter(loader))
++    assert x.shape == (8, LIN, 1, PATCH, PATCH) and y.shape == (8, LOUT, 1, PATCH, PATCH)
++    assert torch.isfinite(y).all()  # NaN -> 0 preserved
++
++
++def test_suggest_tier_weights_monotone_and_capped():
++    w = suggest_tier_weights([0.07, 0.03, 0.004, 0.0015], gamma=0.5, w_max=20.0)
++    assert len(w) == 4 and all(1.0 <= v <= 20.0 for v in w)
++    assert w == sorted(w)
++
++
++# ----------------------------------------------------------------------------
++# Loss
++# ----------------------------------------------------------------------------
++def test_tiered_loss_weights_and_boundaries():
++    loss = TieredWeightedMSELoss(thresholds=[1.0, 5.0], weights=[2.0, 10.0])
++    target = torch.tensor([0.0, 0.99, 1.0, 4.99, 5.0, 60.0]).view(1, 1, 1, 2, 3)
++    tiers = loss.tiers(target).flatten().tolist()
++    assert tiers == [0, 0, 1, 1, 2, 2]  # thresholds are inclusive (>=)
++    pred = torch.zeros_like(target)
++    w = loss.weight_map(pred, target).flatten().tolist()
++    assert w == [1.0, 1.0, 2.0, 2.0, 10.0, 10.0]
++    expected = ((target**2).flatten() * torch.tensor(w)).mean()
++    torch.testing.assert_close(loss(pred, target), expected)
++
++
++def test_tiered_loss_is_bounded_vs_linear_weight():
++    # A 60 mm/h pixel: linear weight (1 + 2*y) = 121, tiered weight stays capped.
++    from ainpp_pb_latam.losses import WeightedMSELoss
++
++    target = torch.full((1, 1, 1, 4, 4), 60.0)
++    pred = torch.zeros_like(target)
++    lin = WeightedMSELoss(alpha=2.0, threshold=0.0)(pred, target)
++    tier = TieredWeightedMSELoss(thresholds=[0.1, 5.0, 10.0], weights=[2.0, 5.0, 8.0])(pred, target)
++    assert tier.item() < lin.item() / 10
++
++
++def test_tiered_loss_under_factor_only_penalises_underprediction():
++    loss = TieredWeightedMSELoss(thresholds=[5.0], weights=[4.0], under_factor=1.5, under_from=5.0)
++    target = torch.full((1, 1, 1, 2, 2), 10.0)
++    under = loss(torch.full_like(target, 8.0), target)  # error 2 below
++    over = loss(torch.full_like(target, 12.0), target)  # error 2 above
++    assert under.item() == pytest.approx(1.5 * over.item())
++
++
++def test_tiered_loss_gradient_and_device_buffers():
++    loss = TieredWeightedMSELoss()
++    pred = torch.rand(2, 6, 1, 16, 16, requires_grad=True)
++    target = torch.rand(2, 6, 1, 16, 16) * 30
++    loss(pred, target).backward()
++    assert torch.isfinite(pred.grad).all() and pred.grad.abs().sum() > 0
++    assert {n for n, _ in loss.named_buffers()} == {"thresholds", "tier_weights"}
++
++
++def test_per_tier_mse_reports_nan_for_absent_tier():
++    loss = TieredWeightedMSELoss(thresholds=[1.0, 50.0], weights=[2.0, 3.0])
++    target = torch.tensor([0.5, 2.0]).view(1, 1, 1, 1, 2)
++    out = loss.per_tier_mse(torch.zeros_like(target), target)
++    assert out[0].item() == pytest.approx(0.25) and out[1].item() == pytest.approx(4.0)
++    assert torch.isnan(out[2])
++
++
++def test_hydra_config_instantiates_hybrid():
++    from hydra.utils import instantiate
++    from omegaconf import OmegaConf
++
++    cfg = OmegaConf.load(Path(__file__).parents[1] / "conf" / "loss" / "tiered_hybrid.yaml")
++    crit = instantiate(cfg)
++    assert isinstance(crit, HybridLoss) and len(crit.losses) == 3
++    pred = torch.rand(2, 6, 1, 32, 32)
++    target = torch.rand(2, 6, 1, 32, 32) * 20
++    assert torch.isfinite(crit(pred, target))
